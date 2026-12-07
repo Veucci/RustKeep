@@ -61,6 +61,8 @@ docker pull veucci/rustkeep
 docker run -p 8080:8080 -v rustkeep-data:/data --env-file .env veucci/rustkeep
 ```
 
+`latest` is the newest release. Every release is also kept as `veucci/rustkeep:<version>` (for example `0.2.1`) and `veucci/rustkeep:sha-<commit>`, and the image's `org.opencontainers.image.revision` label holds the full commit hash. Each version matches a `v<version>` git tag.
+
 To build it yourself instead:
 
 ```bash
@@ -90,6 +92,14 @@ To run an optimized build locally, as the Docker image does:
 cd web && npm install && trunk build --release && cd ..
 cargo run --release
 ```
+
+## Releasing
+
+```bash
+./scripts/release.sh
+```
+
+Run it on a clean `master` that matches `origin/master`, after `docker login`. It bumps the patch version (`minor` or `major` as an argument bumps those instead), commits `chore: release <version>`, tags `v<version>`, builds the image with `<version>`, `sha-<commit>` and `latest` tags, pushes them to Docker Hub, and then pushes the commit and tag to GitHub. If the build or a push fails, the release commit and tag are undone.
 
 ## Configuration
 
