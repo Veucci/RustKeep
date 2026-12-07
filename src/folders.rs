@@ -1,8 +1,14 @@
+use std::sync::Arc;
+
+use aide::axum::ApiRouter;
+use aide::axum::routing as api;
 use axum::Json;
-use axum::extract::{Multipart, Path, Query, Request};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request};
 use axum::http::StatusCode;
 use axum::response::Response;
+use axum::routing::{get, post};
 use libsql::params;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -10,7 +16,7 @@ use crate::auth::User;
 use crate::files::{Edit, ShareReq, Stored, clear_share, serve, set_share};
 use crate::requests::{Origin, store};
 use crate::util::{Res, all, bad, err, exec, not_found, one, uuid};
-use crate::St;
+use crate::{App, St};
 
 const SUBTREE: &str = "WITH RECURSIVE sub(id) AS (SELECT id FROM folders WHERE id = ?1 AND user_id = ?2 \
      UNION ALL SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id)";
@@ -19,15 +25,21 @@ const SHARED: &str = "WITH RECURSIVE sub(id) AS (SELECT id FROM folders WHERE sh
      AND (share_expires IS NULL OR share_expires > unixepoch()) \
      UNION ALL SELECT f.id FROM folders f JOIN sub ON f.parent_id = sub.id)";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Folder {
     id: String,
     name: String,
+    /// Parent folder id, null for a top-level folder.
     parent_id: Option<String>,
+    /// Creation time in Unix seconds.
     created: i64,
+    /// 1 if starred, 0 otherwise.
     starred: i64,
+    /// Public share token, the folder is listed at `/api/public/folders/{token}`; null when not shared.
     share_token: Option<String>,
+    /// Share expiry in Unix seconds, null means the share never expires.
     share_expires: Option<i64>,
+    /// 1 if visitors of the share link may upload files, 0 otherwise.
     share_uploads: i64,
 }
 
@@ -162,7 +174,7 @@ pub async fn public_raw(app: St, Path((t, id)): Path<(String, String)>, req: Req
     serve(&app, f, req).await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 pub struct UploadQ {
     folder: Option<String>,
 }
@@ -187,4 +199,50 @@ pub async fn public_upload(app: St, Path(t): Path<String>, Query(q): Query<Uploa
         return Err(bad("No file in request"));
     }
     Ok(Json(json!({ "saved": saved })))
+}
+
+pub fn routes() -> ApiRouter<Arc<App>> {
+    ApiRouter::new()
+        .api_route(
+            "/api/folders",
+            api::get_with(list, |op| {
+                op.id("listFolders")
+                    .summary("List folders")
+                    .description("Returns every folder of the user as a flat list sorted by name; rebuild the tree with `parent_id`.")
+            })
+            .post_with(create, |op| {
+                op.id("createFolder")
+                    .summary("Create a folder")
+                    .description("`parent` is the parent folder id, null for a top-level folder. Returns `{ \"id\": \"...\" }`.")
+            }),
+        )
+        .api_route(
+            "/api/folders/{id}",
+            api::put_with(update, |op| {
+                op.id("updateFolder").summary("Rename, move or star a folder").description(
+                    "Sets all three fields at once, so send the current values for the ones you keep; a null `parent` makes it a \
+                     top-level folder. Moving a folder into itself or one of its subfolders fails with 400.",
+                )
+            })
+            .delete_with(remove, |op| {
+                op.id("deleteFolder").summary("Delete a folder").description(
+                    "Permanently deletes the folder, all its subfolders, every file inside them and the upload links that \
+                     target them.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/folders/{id}/share",
+            api::post_with(share, |op| {
+                op.id("shareFolder").summary("Create a folder share link").description(
+                    "Generates a new share token, replacing any previous one, and returns `{ \"token\": \"...\" }`. The folder \
+                     and its subfolders are then browsable without authentication at `/api/public/folders/{token}`; archived files \
+                     are hidden. `uploads: true` also lets visitors upload files into it.",
+                )
+            })
+            .delete_with(unshare, |op| op.id("unshareFolder").summary("Remove the folder share link")),
+        )
+        .route("/api/public/folders/{token}", get(public_list))
+        .route("/api/public/folders/{token}/files/{id}", get(public_raw))
+        .route("/api/public/folders/{token}/upload", post(public_upload).layer(DefaultBodyLimit::disable()))
 }

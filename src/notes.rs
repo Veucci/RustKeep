@@ -1,36 +1,49 @@
+use std::sync::Arc;
+
+use aide::axum::routing as api;
+use aide::axum::{ApiRouter, IntoApiResponse};
 use axum::Json;
-use axum::http::header;
-use axum::response::IntoResponse;
 use axum::extract::{Path, Query};
+use axum::http::header;
+use axum::routing;
 use libsql::params;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::auth::User;
 use crate::export;
 use crate::files::attachment;
-use crate::{images, markdown};
-use crate::{App, St};
-use crate::auth::User;
 use crate::util::{Res, all, bad, exec, one, token, uuid};
+use crate::{App, St, images, markdown};
 
 const SHARED: &str = "share_token = ?1 AND secret = 0 AND trashed_at IS NULL \
                       AND (share_expires IS NULL OR share_expires > unixepoch())";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "NoteListQuery")]
 pub struct ListQ {
+    /// Which notes to list: omitted for active notes, `archived`, `trash`, `project` (active and archived) or `secret` (needs the PIN, API keys get 403).
     view: Option<String>,
+    /// Only notes in this project id.
     project: Option<String>,
+    /// Substring search in title and body, ignoring ASCII case (title only for secret notes).
     q: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 pub struct NoteItem {
     id: String,
     title: String,
+    /// Project the note belongs to, null when it has none.
     project_id: Option<String>,
+    /// 1 when archived, 0 otherwise.
     archived: i64,
+    /// Last change time in Unix seconds.
     updated: i64,
+    /// Public share token, null when the note is not shared.
     share_token: Option<String>,
+    /// 1 when pinned to the top of lists, 0 otherwise.
     pinned: i64,
 }
 
@@ -72,18 +85,27 @@ async fn list_secret(app: &App, user: &User, search: Option<String>) -> Res<Vec<
         .collect())
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Note {
     id: String,
     title: String,
+    /// Note content as Markdown.
     body: String,
+    /// Project the note belongs to, null when it has none.
     project_id: Option<String>,
+    /// 1 for an encrypted secret note that needs the PIN, 0 otherwise.
     secret: i64,
+    /// 1 when archived, 0 otherwise.
     archived: i64,
+    /// Time the note was moved to the trash in Unix seconds, null when not trashed.
     trashed_at: Option<i64>,
+    /// Last change time in Unix seconds.
     updated: i64,
+    /// Public share token, null when the note is not shared.
     share_token: Option<String>,
+    /// Share link expiry in Unix seconds, null when it never expires.
     share_expires: Option<i64>,
+    /// 1 when pinned to the top of lists, 0 otherwise.
     pinned: i64,
 }
 
@@ -107,7 +129,7 @@ pub async fn get(app: St, user: User, Path(id): Path<String>) -> Res<Json<Note>>
     Ok(Json(load(&app, &user, &id).await?))
 }
 
-pub async fn export(app: St, user: User, Path((id, format)): Path<(String, String)>) -> Res<impl IntoResponse> {
+pub async fn export(app: St, user: User, Path((id, format)): Path<(String, String)>) -> Res<impl IntoApiResponse> {
     let n = load(&app, &user, &id).await?;
     let title = if n.title.trim().is_empty() { "Untitled" } else { n.title.trim() };
     let (mime, bytes) = match format.as_str() {
@@ -123,11 +145,15 @@ pub async fn export(app: St, user: User, Path((id, format)): Path<(String, Strin
     Ok(([(header::CONTENT_TYPE, mime.to_owned()), (header::CONTENT_DISPOSITION, disposition)], bytes))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "NoteCreate")]
 pub struct CreateReq {
+    /// Defaults to an empty title. The new note always starts with an empty body.
     #[serde(default)]
     title: String,
+    /// Project to put the note in; ignored when it is not one of your projects.
     project_id: Option<String>,
+    /// Create an encrypted secret note. Needs the PIN, so API keys get 403. Defaults to false.
     #[serde(default)]
     secret: bool,
 }
@@ -150,12 +176,18 @@ pub async fn create(app: St, user: User, Json(r): Json<CreateReq>) -> Res<Json<V
     Ok(Json(json!({ "id": id })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "NoteUpdate")]
 pub struct UpdateReq {
+    /// New title, replaces the old one.
     title: String,
+    /// New Markdown body, replaces the old one completely.
     body: String,
+    /// Project for the note; null or an id that is not one of your projects removes it from its project.
     project_id: Option<String>,
+    /// Revision number of this write; must grow with every write sent with the same `client`, e.g. the current Unix time in milliseconds.
     rev: i64,
+    /// Stable id of the writer, e.g. `agent-<uuid>`; use your own value, never one a browser editor uses.
     client: String,
 }
 
@@ -210,8 +242,10 @@ pub async fn remove(app: St, user: User, Path(id): Path<String>) -> Res<Json<Val
     Ok(Json(json!({ "ok": true })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "NoteShare")]
 pub struct ShareReq {
+    /// Link expiry in Unix seconds, null for a link that never expires.
     expires: Option<i64>,
 }
 
@@ -262,4 +296,80 @@ pub async fn public_update(app: St, Path(t): Path<String>, Json(r): Json<PublicU
     );
     let n = app.db.execute(&sql, params![t, r.title, r.body, r.rev, r.client]).await?;
     Ok(Json(json!({ "saved": n > 0 })))
+}
+
+pub fn routes() -> ApiRouter<Arc<App>> {
+    ApiRouter::new()
+        .api_route(
+            "/api/notes",
+            api::get_with(list, |op| {
+                op.id("listNotes")
+                    .summary("List notes")
+                    .description("Returns notes without their body, pinned first, then most recently updated. Without `view` it lists active non-secret notes.")
+            })
+            .post_with(create, |op| {
+                op.id("createNote")
+                    .summary("Create a note")
+                    .description("Creates a note with an empty body and returns `{ \"id\": \"<uuid>\" }`. Write the content with `PUT /api/notes/{id}`.")
+            }),
+        )
+        .api_route(
+            "/api/notes/{id}",
+            api::get_with(get, |op| {
+                op.id("getNote")
+                    .summary("Get a note")
+                    .description("Returns the note with its Markdown body. Secret notes need the PIN, so API keys get 403 for them.")
+            })
+            .put_with(update, |op| {
+                op.id("updateNote").summary("Update a note").description(
+                    "Replaces the title, body and project of a note and returns `{ \"saved\": bool }`. \
+                     The write is applied only when the stored writer id differs from `client` or `rev` is greater than the stored revision; \
+                     otherwise it is dropped and `saved` is false. \
+                     Send a stable `client` id of your own (never one a browser uses) and a `rev` that grows with every write, \
+                     such as the current Unix time in milliseconds, and your write is never dropped. \
+                     There is no merging: read the note first and send the full new body. \
+                     A browser editor that already has the note open keeps its own copy, and its next autosave overwrites your change. \
+                     Secret notes need the PIN, so API keys get 403.",
+                )
+            })
+            .delete_with(remove, |op| {
+                op.id("deleteNote").summary("Delete a note permanently").description(
+                    "Deletes the note and its reminders without going through the trash (use the `trash` action for that). \
+                     Returns `{ \"ok\": true }`. Secret notes need the PIN, so API keys get 404 for them.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/notes/{id}/action/{action}",
+            api::post_with(action, |op| {
+                op.id("noteAction").summary("Archive, trash, restore or pin a note").description(
+                    "`action` is one of `archive`, `unarchive`, `trash`, `restore` (out of the trash), `pin` or `unpin`. \
+                     Returns `{ \"ok\": true }`. Secret notes cannot be changed this way and return 404.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/notes/{id}/export/{format}",
+            api::get_with(export, |op| {
+                op.id("exportNote").summary("Export a note as a file").description(
+                    "`format` is `docx` or `pdf`. Returns the file as a download (`Content-Disposition: attachment`) instead of JSON. \
+                     Images in the note are embedded in the PDF. Secret notes need the PIN, so API keys get 403.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/notes/{id}/share",
+            api::post_with(share, |op| {
+                op.id("shareNote").summary("Create a public share link").description(
+                    "Generates a new share token, replacing any previous one, and returns `{ \"token\": \"<token>\" }`. \
+                     Anyone with the token can read and edit the note without signing in until it expires. Secret notes cannot be shared and return 404.",
+                )
+            })
+            .delete_with(unshare, |op| {
+                op.id("unshareNote")
+                    .summary("Remove the public share link")
+                    .description("Revokes the share token so the old link stops working. Returns `{ \"ok\": true }`.")
+            }),
+        )
+        .route("/api/public/notes/{token}", routing::get(public_get).put(public_update))
 }

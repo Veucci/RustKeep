@@ -1,16 +1,21 @@
+use std::sync::Arc;
+
+use aide::axum::ApiRouter;
+use aide::axum::IntoApiResponse;
+use aide::axum::routing as api;
 use axum::Json;
 use axum::extract::Path;
 use axum::http::header;
-use axum::response::IntoResponse;
 use libsql::params;
 use rust_xlsxwriter::{Format, Workbook, Worksheet};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::St;
 use crate::auth::User;
 use crate::files::{ShareReq, clear_share, set_share};
 use crate::util::{Res, all, archive_set, bad, exec, one, uuid};
+use crate::{App, St};
 
 pub const PROJECT_SELECT: &str = "SELECT p.id, p.name, p.description, p.status, p.created, p.archived, p.share_token, p.share_expires, \
      (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.archived = 0) AS tasks, \
@@ -19,17 +24,25 @@ pub const PROJECT_SELECT: &str = "SELECT p.id, p.name, p.description, p.status, 
 
 const DEFAULT_COLUMNS: [(&str, bool); 3] = [("To do", false), ("In progress", false), ("Done", true)];
 
-#[derive(Serialize, Deserialize)]
+/// A project with its board summary; columns, tasks and custom fields are fetched separately.
+#[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Project {
     id: String,
     name: String,
     description: String,
+    /// Free text; the web app uses `active`, `paused` and `completed`.
     status: String,
+    /// Creation time in Unix seconds.
     created: i64,
+    /// 1 if archived, else 0.
     archived: i64,
+    /// Public share token, null when the project is not shared.
     share_token: Option<String>,
+    /// Share link expiry in Unix seconds, null for no expiry.
     share_expires: Option<i64>,
+    /// Number of non-archived tasks.
     tasks: i64,
+    /// Number of non-archived tasks in done columns.
     done: i64,
 }
 
@@ -47,11 +60,15 @@ pub async fn get(app: St, user: User, Path(id): Path<String>) -> Res<Json<Projec
     Ok(Json(find(&app, &user, &id).await?))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "ProjectInput")]
 pub struct ProjectReq {
+    /// Must not be blank on create.
     name: String,
+    /// Defaults to empty, so omitting it on update clears the description.
     #[serde(default)]
     description: String,
+    /// Ignored on create (starts as `active`); on update null or omitted keeps the current status.
     #[serde(default)]
     status: Option<String>,
 }
@@ -167,7 +184,7 @@ fn sheet<'a>(wb: &'a mut Workbook, name: &str, headers: &[&str]) -> Res<&'a mut 
     Ok(ws)
 }
 
-pub async fn export(app: St, user: User, Path(id): Path<String>) -> Res<impl IntoResponse> {
+pub async fn export(app: St, user: User, Path(id): Path<String>) -> Res<impl IntoApiResponse> {
     let p = find(&app, &user, &id).await?;
     let tasks: Vec<TaskRow> = all(
         &app.db,
@@ -229,4 +246,73 @@ pub async fn export(app: St, user: User, Path(id): Path<String>) -> Res<impl Int
         (header::CONTENT_DISPOSITION, format!("attachment; filename=\"project-{id}.xlsx\"")),
     ];
     Ok((headers, buf))
+}
+
+pub fn routes() -> ApiRouter<Arc<App>> {
+    ApiRouter::new()
+        .api_route(
+            "/api/projects",
+            api::get_with(list, |op| {
+                op.id("listProjects").summary("List projects").description(
+                    "Returns all of the user's projects, archived ones included, newest first. \
+                     A project has board columns (`/api/projects/{id}/columns`), tasks that each live in one column \
+                     (`/api/projects/{id}/tasks`, with subtasks and custom field values) and custom fields (`/api/projects/{id}/fields`). \
+                     `/api/board/columns` and `/api/board/tasks` list columns and tasks of all non-archived projects at once.",
+                )
+            })
+            .post_with(create, |op| {
+                op.id("createProject").summary("Create a project").description(
+                    "Creates the project with three columns: `To do`, `In progress` and `Done` (the done column). \
+                     Returns `{ \"id\": \"<uuid>\" }`.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/projects/{id}",
+            api::get_with(get, |op| op.id("getProject").summary("Get a project"))
+                .put_with(update, |op| {
+                    op.id("updateProject").summary("Update a project").description(
+                        "Replaces name and description, and sets `status` when it is given (null keeps the current status). Returns `{ \"ok\": true }`.",
+                    )
+                })
+                .delete_with(remove, |op| {
+                    op.id("deleteProject").summary("Delete a project").description(
+                        "Permanently deletes the project with its columns, tasks, subtasks, task reminders, custom fields and field values. \
+                         Notes and files linked to the project are kept and unlinked. Returns `{ \"ok\": true }`.",
+                    )
+                }),
+        )
+        .api_route(
+            "/api/projects/{id}/export",
+            api::get_with(export, |op| {
+                op.id("exportProject").summary("Export a project as Excel").description(
+                    "Downloads an XLSX workbook named `project-<id>.xlsx` with four sheets: Project (name, description, status, task counts), \
+                     Tasks (title, column, due date, description and one column per custom field with multiple values joined by `, `; archived tasks included), \
+                     Notes (non-secret, non-trashed notes linked to the project) and Files (linked files with type and size in bytes).",
+                )
+                .response_with::<200, Vec<u8>, _>(|r| r.description("The workbook, sent as `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`."))
+            }),
+        )
+        .api_route(
+            "/api/projects/{id}/action/{action}",
+            api::post_with(action, |op| {
+                op.id("archiveProject").summary("Archive or unarchive a project").description(
+                    "`action` is `archive` or `unarchive`; any other value returns 400. \
+                     Archived projects are left out of the `/api/board/*` overview. Returns `{ \"ok\": true }`.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/projects/{id}/share",
+            api::post_with(share, |op| {
+                op.id("shareProject").summary("Share a project board publicly").description(
+                    "Creates a new read-only public link, replacing any previous one. \
+                     `expires` is a Unix time in seconds or null for no expiry; `uploads` is ignored for projects. \
+                     Returns `{ \"token\": \"<token>\" }`; the board is then viewable without login at `/b/<token>` in the web app.",
+                )
+            })
+            .delete_with(unshare, |op| {
+                op.id("unshareProject").summary("Stop sharing a project").description("Revokes the public link. Returns `{ \"ok\": true }`.")
+            }),
+        )
 }

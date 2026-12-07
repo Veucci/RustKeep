@@ -1,8 +1,14 @@
+use std::sync::Arc;
+
+use aide::axum::ApiRouter;
+use aide::axum::routing as api;
 use axum::Json;
 use axum::extract::multipart::Field;
-use axum::extract::{Multipart, Path};
+use axum::extract::{DefaultBodyLimit, Multipart, Path};
 use axum::http::StatusCode;
+use axum::routing::{get, post};
 use libsql::params;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -16,30 +22,46 @@ const NAME_LIMIT: usize = 100;
 const NOTE_LIMIT: usize = 2000;
 const OPEN: &str = "token = ?1 AND active = 1 AND (expires IS NULL OR expires > unixepoch())";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 pub struct UploadLink {
     id: String,
+    /// Folder that receives the uploads, null means the root.
     folder_id: Option<String>,
+    /// Public token, senders upload through `/api/public/uploads/{token}`.
     token: String,
     title: String,
     description: String,
+    /// 1 if the link is password protected, 0 otherwise.
     locked: i64,
+    /// Expiry in Unix seconds, null means the link never expires.
     expires: Option<i64>,
+    /// 1 if the link accepts uploads, 0 if paused.
     active: i64,
+    /// Creation time in Unix seconds.
     created: i64,
+    /// Number of files received through the link.
     files: i64,
+    /// Total size of the received files in bytes.
     bytes: i64,
+    /// Time of the latest received file in Unix seconds, null if none yet.
     last_upload: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "UploadLinkInput")]
 pub struct LinkReq {
+    /// Title shown to senders, 1 to 200 characters.
     title: String,
+    /// Text shown to senders, defaults to empty.
     #[serde(default)]
     description: String,
+    /// Folder id that receives the uploads; null or unknown means the root.
     folder: Option<String>,
+    /// Expiry in Unix seconds, null means the link never expires.
     expires: Option<i64>,
+    /// Password senders must enter. Null keeps the current one (none on create), an empty string removes it.
     password: Option<String>,
+    /// Whether the link accepts uploads, defaults to true.
     #[serde(default = "enabled")]
     active: bool,
 }
@@ -259,6 +281,37 @@ async fn notify(app: &App, link: &Target, sender: &Sender, count: usize) {
     let path = link.folder_id.as_deref().map_or("/files".to_owned(), |f| format!("/files?in={f}"));
     let html = notice_email("New files received", &text, "Open files", &app.url(&path), &app.url("/icon-192.png"));
     app.mail(&owner.email, &format!("{} sent you {count} file(s)", sender.name), html).await;
+}
+
+pub fn routes() -> ApiRouter<Arc<App>> {
+    ApiRouter::new()
+        .api_route(
+            "/api/upload-links",
+            api::get_with(list, |op| {
+                op.id("listUploadLinks")
+                    .summary("List upload links")
+                    .description("Upload links let people without an account send files into one of your folders. Newest first, with upload statistics.")
+            })
+            .post_with(create, |op| {
+                op.id("createUploadLink").summary("Create an upload link").description(
+                    "Returns `{ \"id\": \"...\", \"token\": \"...\" }`. Received files are stored under the sender's file name \
+                     (numbered if taken), and the owner is emailed after each upload when email sending is configured.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/upload-links/{id}",
+            api::put_with(update, |op| {
+                op.id("updateUploadLink")
+                    .summary("Update an upload link")
+                    .description("Replaces title, description, folder, expiry and active state; `password` null keeps the current password.")
+            })
+            .delete_with(remove, |op| {
+                op.id("deleteUploadLink").summary("Delete an upload link").description("Files already received through the link are kept.")
+            }),
+        )
+        .route("/api/public/uploads/{token}", get(public_get).post(public_upload).layer(DefaultBodyLimit::disable()))
+        .route("/api/public/uploads/{token}/unlock", post(unlock))
 }
 
 #[cfg(test)]

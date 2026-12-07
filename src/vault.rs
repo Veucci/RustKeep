@@ -1,12 +1,16 @@
+use std::sync::Arc;
+
+use aide::axum::ApiRouter;
 use axum::Json;
 use axum::extract::Path;
+use axum::routing::get;
 use libsql::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::St;
 use crate::auth::User;
 use crate::util::{Res, all, bad, exec, one, uuid};
+use crate::{App, St};
 
 #[derive(Serialize, Deserialize)]
 pub struct Item {
@@ -64,4 +68,10 @@ pub async fn remove(app: St, user: User, Path(id): Path<String>) -> Res<Json<Val
     user.need_pin()?;
     exec(&app.db, "DELETE FROM vault WHERE id = ?1 AND user_id = ?2", params![id.as_str(), user.id.as_str()]).await?;
     Ok(Json(json!({ "ok": true })))
+}
+
+pub fn routes() -> ApiRouter<Arc<App>> {
+    ApiRouter::new()
+        .route("/api/vault", get(list).post(create))
+        .route("/api/vault/{id}", get(reveal).delete(remove))
 }

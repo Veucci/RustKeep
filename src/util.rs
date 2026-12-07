@@ -23,6 +23,10 @@ impl IntoResponse for AppError {
     }
 }
 
+impl aide::OperationOutput for AppError {
+    type Inner = ();
+}
+
 impl<E: std::error::Error> From<E> for AppError {
     fn from(e: E) -> Self {
         eprintln!("error: {e}");
@@ -52,6 +56,10 @@ pub fn archive_set(action: &str) -> Res<&'static str> {
 
 pub fn token() -> String {
     hex::encode(rand::random::<[u8; 24]>())
+}
+
+pub fn digest(t: &str) -> String {
+    hex::encode(Sha256::digest(t.as_bytes()))
 }
 
 pub fn uuid() -> String {

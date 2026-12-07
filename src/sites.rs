@@ -1,13 +1,18 @@
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
+use std::sync::Arc;
 
+use aide::axum::ApiRouter;
+use aide::axum::routing as api;
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Multipart, OriginalUri, Path, Query, Request};
+use axum::extract::{DefaultBodyLimit, Multipart, OriginalUri, Path, Query, Request};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
 use hmac::{Hmac, Mac};
 use libsql::params;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -24,35 +29,54 @@ const UNLOCK_SECS: i64 = 7 * 86400;
 const SANDBOX: &str = "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads \
      allow-presentation allow-pointer-lock allow-orientation-lock allow-top-navigation-by-user-activation";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Site {
     id: String,
+    /// Unique site name, the site is served publicly at `/site/{name}/`.
     name: String,
+    /// 1 if the site is served, 0 if disabled.
     enabled: i64,
+    /// 1 if visitors need a password, 0 otherwise.
     locked: i64,
+    /// Expiry in Unix seconds after which the site is no longer served, null means never.
     expires: Option<i64>,
+    /// Number of GET requests to the root `index.html`.
     views: i64,
+    /// Number of files in the site.
     files: i64,
+    /// Total size of the site files in bytes.
     bytes: i64,
+    /// Creation time in Unix seconds.
     created: i64,
+    /// Time of the last content change in Unix seconds.
     updated: i64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 pub struct SiteFile {
+    /// Path relative to the site root, like `index.html` or `css/app.css`.
     path: String,
+    /// Size in bytes.
     size: i64,
+    /// MIME type derived from the file extension.
     mime: String,
+    /// Creation time in Unix seconds.
     created: i64,
+    /// Time of the last content change in Unix seconds.
     updated: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "SiteInput")]
 pub struct SiteReq {
+    /// 1 to 63 lowercase letters, digits and hyphens, not starting or ending with a hyphen; unique across all users.
     name: String,
+    /// Whether the site is served, defaults to true.
     #[serde(default = "enabled")]
     enabled: bool,
+    /// Visitor password. Null keeps the current one (none on create), an empty string removes it.
     password: Option<String>,
+    /// Expiry in Unix seconds, null means never.
     expires: Option<i64>,
 }
 
@@ -108,32 +132,44 @@ struct Staged {
     size: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "SiteUploadQuery")]
 pub struct UploadQ {
+    /// Make the upload the complete site content: existing files not in the upload are deleted.
     #[serde(default)]
     replace: bool,
+    /// Folder inside the site to put the uploaded paths under, empty means the site root.
     #[serde(default)]
     dir: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "SiteFileQuery")]
 pub struct FileQ {
+    /// File path relative to the site root, like `css/app.css`.
     path: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "SiteFileMove")]
 pub struct Move {
+    /// Current path of an existing file.
     from: String,
+    /// New path, must not exist yet.
     to: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "SiteFileMoves")]
 pub struct MoveReq {
+    /// Moves applied in order, all or nothing.
     moves: Vec<Move>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "SiteFileDelete")]
 pub struct DeleteReq {
+    /// Paths to delete; paths that do not exist are ignored.
     paths: Vec<String>,
 }
 
@@ -582,6 +618,94 @@ pub async fn unlock(app: St, Path(name): Path<String>, Json(r): Json<UnlockReq>)
     let c = format!("{}={value}; Path={path}; HttpOnly; SameSite=None; Secure; Max-Age={UNLOCK_SECS}", cookie_name(&site));
     headers.insert(header::SET_COOKIE, HeaderValue::from_str(&c)?);
     Ok((headers, Json(json!({ "ok": true }))))
+}
+
+pub fn routes() -> ApiRouter<Arc<App>> {
+    ApiRouter::new()
+        .api_route(
+            "/api/sites",
+            api::get_with(list, |op| {
+                op.id("listSites")
+                    .summary("List sites")
+                    .description("Sites are static websites served publicly at `/site/{name}/`. Newest first, with file counts and sizes.")
+            })
+            .post_with(create, |op| {
+                op.id("createSite")
+                    .summary("Create a site")
+                    .description("Creates an empty site. Fails with 409 when the name is taken. Returns `{ \"id\": \"...\", \"name\": \"...\" }`.")
+            }),
+        )
+        .api_route(
+            "/api/sites/{id}",
+            api::put_with(update, |op| {
+                op.id("updateSite")
+                    .summary("Update site settings")
+                    .description("Replaces name, enabled state and expiry; `password` null keeps the current password. Fails with 409 when the name is taken.")
+            })
+            .delete_with(remove, |op| op.id("deleteSite").summary("Delete a site").description("Permanently deletes the site and all its files.")),
+        )
+        .api_route(
+            "/api/sites/{id}/files",
+            api::get_with(files, |op| op.id("listSiteFiles").summary("List site files").description("Returns every file of the site sorted by path."))
+                .post_with(upload, |op| {
+                    op.id("uploadSiteFiles").summary("Upload site files").description(
+                        "Takes `multipart/form-data` with these parts, in any number: `file` (a file, stored at the path given by \
+                         the preceding `path` part, or at its own filename), `path` (text, the site path for the next `file` part) \
+                         and `zip` (a zip archive whose entries are stored at their paths, at most 10000 entries and 1 GiB \
+                         uncompressed). Backslashes become `/`, `.` and `..` segments are rejected, `__MACOSX`, `.DS_Store` and \
+                         `Thumbs.db` are skipped. Files at existing paths are overwritten. With `replace=true` and no root \
+                         `index.html`, a single top folder that contains `index.html` is stripped from all paths. Returns the \
+                         full file list.",
+                    )
+                })
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .api_route(
+            "/api/sites/{id}/file",
+            api::get_with(raw, |op| {
+                op.id("downloadSiteFile").summary("Download a site file").description(
+                    "Returns the bytes of the file at `path` with a `Content-Type` derived from its extension. Supports `Range` \
+                     requests.",
+                )
+            })
+            .put_with(put_file, |op| {
+                op.id("writeSiteFile")
+                    .summary("Create or overwrite a site file")
+                    .description("The raw request body becomes the content of the file at `path`. Returns `{ \"ok\": true }`.")
+            })
+            .layer(DefaultBodyLimit::disable()),
+        )
+        .api_route(
+            "/api/sites/{id}/move",
+            api::post_with(move_files, |op| {
+                op.id("moveSiteFiles").summary("Move or rename site files").description(
+                    "Fails with 404 when a source path does not exist and 409 when a target path is taken; nothing is changed \
+                     then. Returns the full file list.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/sites/{id}/delete",
+            api::post_with(delete_files, |op| op.id("deleteSiteFiles").summary("Delete site files").description("Returns the remaining file list.")),
+        )
+        .api_route(
+            "/api/sites/{id}/preview",
+            api::get_with(preview, |op| {
+                op.id("previewSite").summary("Get a site preview URL").description(
+                    "Returns `{ \"url\": \"/preview/s/{token}/{path}\" }`, relative to the server URL. The signed URL works for \
+                     one hour without authentication, even for disabled, expired or password protected sites, and serves the \
+                     other site files by relative path.",
+                )
+            }),
+        )
+        .route("/api/public/sites/{name}", get(public_get))
+        .route("/api/public/sites/{name}/unlock", post(unlock))
+        .route("/site/{name}", get(redirect))
+        .route("/site/{name}/", get(serve))
+        .route("/site/{name}/{*path}", get(serve))
+        .route("/preview/s/{token}", get(redirect))
+        .route("/preview/s/{token}/", get(preview_serve))
+        .route("/preview/s/{token}/{*path}", get(preview_serve))
 }
 
 #[cfg(test)]

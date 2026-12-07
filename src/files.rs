@@ -1,9 +1,15 @@
+use std::sync::Arc;
+
+use aide::axum::ApiRouter;
+use aide::axum::routing as api;
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Multipart, Path, Query, Request};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, Request};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
+use axum::routing::get;
 use libsql::params;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -15,17 +21,24 @@ use crate::sites::{self, PreviewTarget};
 use crate::util::{PREVIEW_SECS, Res, all, archive_set, bad, encode_path, err, exec, not_found, one, token, uuid};
 use crate::{App, St};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "FileListQuery")]
 pub struct ListQ {
+    /// Project id. Listing returns only files of this project; an upload attaches the new files to it.
     project: Option<String>,
+    /// Upload only: target folder id, omitted or unknown means the root.
     folder: Option<String>,
+    /// Upload only: overwrite the content of a same-named file in the target folder instead of adding a numbered copy.
     #[serde(default)]
     replace: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "FileConflictCheck")]
 pub struct ConflictQ {
+    /// Folder id to check in, null means the root.
     folder: Option<String>,
+    /// File names to check.
     names: Vec<String>,
 }
 
@@ -34,9 +47,12 @@ struct Key {
     key: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "FileOrFolderEdit")]
 pub struct Edit {
+    /// Name, trimmed, 1 to 255 characters, no `/`.
     pub name: String,
+    /// Parent folder id; null, omitted or unknown places the item at the root.
     pub parent: Option<String>,
     pub starred: bool,
 }
@@ -51,21 +67,33 @@ impl Edit {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 pub struct FileItem {
     id: String,
     name: String,
+    /// MIME type sent at upload time.
     mime: String,
+    /// Size in bytes.
     size: i64,
+    /// Project the file belongs to, null if none.
     project_id: Option<String>,
+    /// Upload time in Unix seconds, reset when the content is replaced on upload.
     created: i64,
+    /// Public share token, the file is served at `/api/public/files/{token}`; null when not shared.
     share_token: Option<String>,
+    /// Share expiry in Unix seconds, null means the share never expires.
     share_expires: Option<i64>,
+    /// 1 if archived, 0 otherwise.
     archived: i64,
+    /// Containing folder id, null means the root.
     folder_id: Option<String>,
+    /// 1 if starred, 0 otherwise.
     starred: i64,
+    /// Upload link the file was received through, null for the owner's own uploads.
     upload_link_id: Option<String>,
+    /// Name the sender entered on the upload link page.
     uploader: Option<String>,
+    /// Message the sender entered on the upload link page.
     upload_note: Option<String>,
 }
 
@@ -187,8 +215,10 @@ pub async fn upload(app: St, user: User, Query(q): Query<ListQ>, mut mp: Multipa
 
 const CONVERT_LIMIT: i64 = 50 * 1024 * 1024;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "FileConvert")]
 pub struct ConvertReq {
+    /// Target format extension, one of the values from `GET /api/files/{id}/convert`.
     to: String,
 }
 
@@ -378,9 +408,12 @@ pub async fn remove(app: St, user: User, Path(id): Path<String>) -> Res<Json<Val
     Ok(Json(json!({ "ok": true })))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "FileOrFolderShare")]
 pub struct ShareReq {
+    /// Expiry in Unix seconds, null means the link never expires.
     pub expires: Option<i64>,
+    /// Folders only: let visitors of the share link upload files into the folder.
     #[serde(default)]
     pub uploads: bool,
 }
@@ -404,6 +437,110 @@ pub async fn share(app: St, user: User, Path(id): Path<String>, Json(r): Json<Sh
 
 pub async fn unshare(app: St, user: User, Path(id): Path<String>) -> Res<Json<Value>> {
     clear_share(&app, "files", &id, &user).await
+}
+
+pub fn routes() -> ApiRouter<Arc<App>> {
+    ApiRouter::new()
+        .api_route(
+            "/api/files",
+            api::get_with(list, |op| {
+                op.id("listFiles")
+                    .summary("List files")
+                    .description("Returns every file of the user, archived ones included, newest first. `folder` and `replace` are ignored here.")
+            })
+            .post_with(upload, |op| {
+                op.id("uploadFiles").summary("Upload files").description(
+                    "Takes `multipart/form-data`: every part with a filename is stored as a file under that name with the part's \
+                     `Content-Type`, parts without a filename are ignored. Query `folder` picks the target folder and `project` the \
+                     project. When a file with the same name already exists in the folder, `replace=true` overwrites its content \
+                     (same id, `created` reset, unarchived), otherwise the new file gets a numbered name like `report (1).pdf`. \
+                     Returns `[{ \"id\": \"...\", \"name\": \"...\" }]` with the final name of each saved file.",
+                )
+            })
+            .layer(DefaultBodyLimit::disable()),
+        )
+        .api_route(
+            "/api/files/conflicts",
+            api::post_with(conflicts, |op| {
+                op.id("checkFileConflicts")
+                    .summary("Check file name conflicts")
+                    .description("Returns the subset of `names` that already exist in the folder, useful before an upload.")
+            }),
+        )
+        .api_route(
+            "/api/files/{id}",
+            api::put_with(update, |op| {
+                op.id("updateFile").summary("Rename, move or star a file").description(
+                    "Sets all three fields at once, so send the current values for the ones you keep; a null `parent` moves the \
+                     file to the root. Fails with 409 when the target folder already has a file with that name.",
+                )
+            })
+            .delete_with(remove, |op| op.id("deleteFile").summary("Delete a file").description("Deletes the file and its stored content permanently.")),
+        )
+        .api_route(
+            "/api/files/{id}/action/{action}",
+            api::post_with(action, |op| op.id("fileAction").summary("Archive or unarchive a file").description("`action` is `archive` or `unarchive`.")),
+        )
+        .api_route(
+            "/api/files/{id}/raw",
+            api::get_with(raw, |op| {
+                op.id("downloadFile").summary("Download file content").description(
+                    "Returns the file bytes with its stored `Content-Type` and an inline `Content-Disposition` carrying the file \
+                     name. Supports `Range` requests.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/files/{id}/preview",
+            api::get_with(preview, |op| {
+                op.id("previewFile").summary("Get a file preview URL").description(
+                    "Returns `{ \"url\": \"/preview/f/{token}/{name}\" }`, relative to the server URL. The signed URL works \
+                     without authentication for one hour and also serves sibling files of the same folder by relative path \
+                     (subfolders by name), so HTML pages can load their CSS, scripts and images.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/files/{id}/content",
+            api::put_with(put_content, |op| {
+                op.id("replaceFileContent").summary("Replace file content").description(
+                    "The raw request body becomes the new content; name, MIME type and folder stay the same. Returns \
+                     `{ \"ok\": true, \"size\": <bytes> }`.",
+                )
+            })
+            .layer(DefaultBodyLimit::disable()),
+        )
+        .api_route(
+            "/api/files/{id}/convert",
+            api::get_with(formats, |op| {
+                op.id("listFileConversions").summary("List conversion formats").description(
+                    "Returns the extensions the file can be converted to, based on its own extension. Images (png, jpg, webp, \
+                     gif, bmp, ico, tiff, tga, qoi, svg) convert to png, jpg, webp, gif, bmp, ico, tiff, tga, qoi or pdf; \
+                     documents (md, txt, docx, pdf) to pdf, docx, html, md or txt; tables (xlsx, xls, ods, csv, json) to xlsx, \
+                     csv or json; audio (mp3, flac, ogg, oga, m4a, aac) to wav. Other files return an empty list.",
+                )
+            })
+            .post_with(convert, |op| {
+                op.id("convertFile").summary("Convert a file").description(
+                    "Converts the file to `to` and saves the result as a new file in the same folder and project, named \
+                     `{stem}.{to}` (numbered if taken); the original is kept. Markdown to pdf or html embeds the images it \
+                     references. Files over 50 MB are rejected, a failed conversion returns 422. Returns \
+                     `{ \"id\": \"...\", \"name\": \"...\" }` of the new file.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/files/{id}/share",
+            api::post_with(share, |op| {
+                op.id("shareFile").summary("Create a file share link").description(
+                    "Generates a new share token, replacing any previous one, and returns `{ \"token\": \"...\" }`. The file is \
+                     then downloadable without authentication at `/api/public/files/{token}`. `uploads` is ignored for files.",
+                )
+            })
+            .delete_with(unshare, |op| op.id("unshareFile").summary("Remove the file share link")),
+        )
+        .route("/api/public/files/{token}", get(public_raw))
+        .route("/preview/f/{token}/{*path}", get(preview_serve))
 }
 
 #[cfg(test)]

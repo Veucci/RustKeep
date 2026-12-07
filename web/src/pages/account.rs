@@ -1,6 +1,6 @@
 use icons::{
-    Bell, CalendarDays, Camera, ExternalLink, Folder, FolderOpen, Github, Globe, HardDrive, KeyRound,
-    Linkedin, Mail, Notebook, SquareCheck, SquareKanban, Trash2,
+    Bell, CalendarDays, Camera, Copy, ExternalLink, Folder, FolderOpen, Github, Globe, HardDrive, KeyRound,
+    Linkedin, Mail, Notebook, Plus, SquareCheck, SquareKanban, Trash2, TriangleAlert,
 };
 use leptos::ev::SubmitEvent;
 use leptos::html;
@@ -11,13 +11,18 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::api;
+use crate::components::ui::alert::{Alert, AlertDescription};
 use crate::components::ui::badge::{Badge, BadgeVariant};
 use crate::components::ui::button::{Button, ButtonLink, ButtonSize, ButtonVariant};
-use crate::components::ui::card::{Card, CardContent, CardDescription, CardHeader, CardTitle};
+use crate::components::ui::card::{Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle};
+use crate::components::ui::date_picker::DatePicker;
+use crate::components::ui::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
 use crate::components::ui::input::{Input, InputType};
 use crate::components::ui::label::Label;
 use crate::components::ui::skeleton::Skeleton;
-use crate::widgets::{LogoTile, MeAvatar, PageHeader, fmt_date, fmt_size, use_ui};
+use crate::widgets::{
+    Choice, ListSkeleton, LogoTile, MeAvatar, Modal, Options, PageHeader, copy, fmt_date, fmt_size, owned, parse_local, use_ui,
+};
 
 const REPO: &str = "https://github.com/Veucci/RustKeep";
 const AUTHOR: &str = "Efe Özkan";
@@ -54,6 +59,7 @@ pub fn AccountPage() -> impl IntoView {
                 <ProfileForm />
                 <PasswordForm />
             </div>
+            <ApiKeysCard />
             {move || match data() {
                 Some(s) => view! { <UsageCard stats=s /> }.into_any(),
                 None => view! { <Skeleton class="h-64 rounded-xl" /> }.into_any(),
@@ -244,6 +250,223 @@ fn PasswordForm() -> impl IntoView {
                 </form>
             </CardContent>
         </Card>
+    }
+}
+
+const SCOPES: Options = &[("read", "Read only"), ("write", "Read and write")];
+
+#[derive(Clone, Deserialize)]
+struct ApiKey {
+    id: String,
+    name: String,
+    prefix: String,
+    scope: String,
+    expires: Option<i64>,
+    last_used: Option<i64>,
+    created: i64,
+}
+
+#[derive(Deserialize)]
+struct CreatedKey {
+    key: String,
+}
+
+fn date_or_never(ts: Option<i64>) -> String {
+    ts.map_or_else(|| "Never".to_owned(), fmt_date)
+}
+
+#[component]
+fn ApiKeysCard() -> impl IntoView {
+    let ui = use_ui();
+    let keys = LocalResource::new(move || async move { ui.run(api::get::<Vec<ApiKey>>("/api/me/keys")).await });
+    let loaded_empty = Memo::new(move |_| keys.get().map(|list| list.is_none_or(|l| l.is_empty())));
+    let creating = RwSignal::new(false);
+    let revoke = Callback::new(move |key: ApiKey| {
+        let message = format!("\"{}\" stops working immediately. Scripts and agents using it lose access.", key.name);
+        ui.confirm(message, "Revoke", move || {
+            let id = key.id.clone();
+            spawn_local(async move {
+                if ui.run(api::del(&format!("/api/me/keys/{id}"))).await.is_some() {
+                    keys.refetch();
+                    ui.notify("API key revoked");
+                }
+            });
+        });
+    });
+    view! {
+        <Card>
+            <CardHeader>
+                <CardTitle>"API keys"</CardTitle>
+                <CardDescription>"Let scripts and AI agents use the RustKeep API on your behalf."</CardDescription>
+                <CardAction class="flex flex-wrap gap-2 justify-end">
+                    <ButtonLink
+                        variant=ButtonVariant::Outline
+                        size=ButtonSize::Sm
+                        href=api::url("/api/docs")
+                        attr:target="_blank"
+                        attr:rel="noopener external"
+                    >
+                        <ExternalLink />
+                        "API reference"
+                    </ButtonLink>
+                    <ButtonLink
+                        variant=ButtonVariant::Outline
+                        size=ButtonSize::Sm
+                        href=api::url("/api/openapi.json")
+                        attr:target="_blank"
+                        attr:rel="noopener external"
+                    >
+                        <ExternalLink />
+                        "OpenAPI spec"
+                    </ButtonLink>
+                    <Button size=ButtonSize::Sm on:click=move |_| creating.set(true)>
+                        <Plus />
+                        "New key"
+                    </Button>
+                </CardAction>
+            </CardHeader>
+            <CardContent class="flex flex-col gap-4">
+                <p class="text-sm text-muted-foreground">
+                    "Send a key in the "
+                    <code class="py-0.5 px-1 font-mono text-xs rounded bg-muted text-foreground">"Authorization: Bearer <key>"</code>
+                    " header. Keys cannot open the vault or secret notes."
+                </p>
+                {move || match loaded_empty.get() {
+                    None => view! { <div class="rounded-lg border"><ListSkeleton rows=2 /></div> }.into_any(),
+                    Some(true) => view! {
+                        <Empty class="py-10">
+                            <EmptyHeader>
+                                <EmptyMedia variant=EmptyMediaVariant::Icon><KeyRound /></EmptyMedia>
+                                <EmptyTitle>"No API keys"</EmptyTitle>
+                                <EmptyDescription>"Create a key to call the API from scripts or AI agents."</EmptyDescription>
+                            </EmptyHeader>
+                        </Empty>
+                    }
+                    .into_any(),
+                    Some(false) => view! {
+                        <div class="rounded-lg border divide-y">
+                            <For each=move || keys.get().flatten().unwrap_or_default() key=|k| (k.id.clone(), k.last_used) let(k)>
+                                <ApiKeyRow key=k on_revoke=revoke />
+                            </For>
+                        </div>
+                    }
+                    .into_any(),
+                }}
+            </CardContent>
+        </Card>
+        {move || creating.get().then(|| view! { <NewKeyDialog open=creating on_created=Callback::new(move |()| keys.refetch()) /> })}
+    }
+}
+
+#[component]
+fn ApiKeyRow(key: ApiKey, on_revoke: Callback<ApiKey>) -> impl IntoView {
+    let (scope, variant) = match key.scope.as_str() {
+        "write" => ("Read and write", BadgeVariant::Warning),
+        _ => ("Read only", BadgeVariant::Muted),
+    };
+    let details = format!(
+        "Created {} · Last used: {} · Expires: {}",
+        fmt_date(key.created),
+        date_or_never(key.last_used),
+        date_or_never(key.expires)
+    );
+    let name = key.name.clone();
+    let prefix = key.prefix.clone();
+    let item = StoredValue::new(key);
+
+    view! {
+        <div class="flex flex-wrap gap-3 items-center py-3 px-4">
+            <div class="flex flex-col flex-1 gap-1 min-w-48">
+                <div class="flex gap-2 items-center">
+                    <span class="font-medium truncate">{name}</span>
+                    <Badge variant>{scope}</Badge>
+                </div>
+                <code class="font-mono text-xs text-muted-foreground">{prefix}</code>
+                <span class="text-xs text-muted-foreground">{details}</span>
+            </div>
+            <Button
+                variant=ButtonVariant::Ghost
+                size=ButtonSize::Sm
+                class="text-destructive"
+                on:click=move |_| on_revoke.run(item.get_value())
+            >
+                <Trash2 />
+                "Revoke"
+            </Button>
+        </div>
+    }
+}
+
+#[component]
+fn NewKeyDialog(open: RwSignal<bool>, on_created: Callback<()>) -> impl IntoView {
+    let ui = use_ui();
+    let name = RwSignal::new(String::new());
+    let scope = RwSignal::new(SCOPES[0].0.to_owned());
+    let expires = RwSignal::new(String::new());
+    let password = RwSignal::new(String::new());
+    let created = RwSignal::new(None::<String>);
+    let submit = move |ev: SubmitEvent| {
+        ev.prevent_default();
+        let end_of_day = parse_local(&format!("{}T23:59:59", expires.get_untracked()));
+        let body = json!({
+            "name": name.get_untracked().trim(),
+            "scope": scope.get_untracked(),
+            "expires": end_of_day,
+            "password": password.get_untracked(),
+        });
+        spawn_local(async move {
+            if let Some(res) = ui.run(api::post::<CreatedKey>("/api/me/keys", &body)).await {
+                created.set(Some(res.key));
+                on_created.run(());
+            }
+        });
+    };
+
+    view! {
+        <Modal open title="New API key" class="overflow-visible!">
+            {move || match created.get() {
+                Some(key) => {
+                    let copied = key.clone();
+                    view! {
+                        <Alert>
+                            <TriangleAlert />
+                            <AlertDescription>"Copy this key now. It will not be shown again."</AlertDescription>
+                        </Alert>
+                        <Input readonly=true class="font-mono" bind_value=RwSignal::new(key) />
+                        <div class="flex gap-2 justify-end">
+                            <Button attr:r#type="button" variant=ButtonVariant::Ghost on:click=move |_| open.set(false)>"Done"</Button>
+                            <Button attr:r#type="button" on:click=move |_| copy(ui, &copied)><Copy />"Copy key"</Button>
+                        </div>
+                    }
+                    .into_any()
+                }
+                None => view! {
+                    <form class="flex flex-col gap-4" on:submit=submit>
+                        <div class="flex flex-col gap-2">
+                            <Label>"Name"</Label>
+                            <Input bind_value=name required=true placeholder="Backup script" />
+                        </div>
+                        <div class="flex flex-col gap-2">
+                            <Label>"Access"</Label>
+                            <Choice class="w-full" options=owned(SCOPES) value=scope on_change=Callback::new(move |v: String| scope.set(v)) />
+                        </div>
+                        <div class="flex flex-col gap-2">
+                            <Label>"Expiration date (optional)"</Label>
+                            <DatePicker bind_value=expires placeholder="Never expires" />
+                        </div>
+                        <div class="flex flex-col gap-2">
+                            <Label>"Current password"</Label>
+                            <Input r#type=InputType::Password bind_value=password required=true autocomplete="current-password" />
+                        </div>
+                        <div class="flex gap-2 justify-end">
+                            <Button attr:r#type="button" variant=ButtonVariant::Ghost on:click=move |_| open.set(false)>"Cancel"</Button>
+                            <Button>"Create key"</Button>
+                        </div>
+                    </form>
+                }
+                .into_any(),
+            }}
+        </Modal>
     }
 }
 

@@ -122,6 +122,12 @@ For Google Calendar, create an OAuth client of type "Web application" in Google 
 
 Keep `SECRET_KEY` (or `DATA_DIR/secret.key`) safe: losing it makes vault entries and secret notes unreadable.
 
+## API
+
+Everything in an account can be read and changed over HTTP, for example by scripts or AI agents. Create an API key on the account page and send it as `Authorization: Bearer rk_...`. Keys are read-only or read and write, can expire, and never unlock the vault or secret notes.
+
+The API reference is generated from the code: Scalar UI at `{PUBLIC_URL}{BASE_PATH}/api/docs`, OpenAPI 3.1 spec at `{PUBLIC_URL}{BASE_PATH}/api/openapi.json`. Point an agent at the spec URL to let it discover the endpoints.
+
 ## Database upgrades
 
 There are no migration files. On start the server compares every table with the schema in `src/main.rs` and rebuilds the ones that changed inside a transaction, copying all rows and every column that still exists. With a local database a full copy is written to `DATA_DIR/rustkeep-backup-<timestamp>.db` first. All ids are UUIDs: rows that still carry an old numeric id get a new UUID, and every column declared with `REFERENCES` is updated with it in the same transaction. Just deploy the new version; existing data is kept.

@@ -5,11 +5,13 @@ mod board;
 mod calendar;
 mod convert;
 mod dashboard;
+mod docs;
 mod export;
 mod fields;
 mod files;
 mod folders;
 mod images;
+mod keys;
 mod markdown;
 mod migrate;
 mod notes;
@@ -28,6 +30,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use aide::axum::ApiRouter;
+use aide::axum::routing as docs_routing;
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{StatusCode, Uri, header};
@@ -150,6 +154,11 @@ CREATE TABLE IF NOT EXISTS site_files (
   id TEXT PRIMARY KEY, site_id TEXT NOT NULL REFERENCES sites(id), path TEXT NOT NULL, key TEXT NOT NULL,
   size INTEGER NOT NULL, mime TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT (unixepoch()),
   created INTEGER NOT NULL DEFAULT (unixepoch()));
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, prefix TEXT NOT NULL,
+  hash TEXT NOT NULL UNIQUE, scope TEXT NOT NULL DEFAULT 'read', expires INTEGER, last_used INTEGER,
+  created INTEGER NOT NULL DEFAULT (unixepoch()));
+CREATE INDEX IF NOT EXISTS api_keys_user ON api_keys(user_id);
 CREATE INDEX IF NOT EXISTS notes_user ON notes(user_id);
 CREATE INDEX IF NOT EXISTS files_user ON files(user_id, folder_id);
 CREATE INDEX IF NOT EXISTS folders_parent ON folders(parent_id);
@@ -200,8 +209,8 @@ fn spa_page(index: &str, uri: &Uri) -> Response {
     Html(index.to_owned()).into_response()
 }
 
-fn api() -> Router<Arc<App>> {
-    Router::new()
+fn api() -> ApiRouter<Arc<App>> {
+    ApiRouter::new()
         .route("/api/auth/register", post(signup::register))
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/logout", post(auth::logout))
@@ -209,93 +218,31 @@ fn api() -> Router<Arc<App>> {
         .route("/api/auth/reset", post(reset::reset))
         .route("/api/auth/approve/{token}", get(signup::review).post(signup::approve))
         .route("/api/auth/reject/{token}", post(signup::reject))
-        .route("/api/me", get(auth::me).put(auth::update_profile))
+        .api_route("/api/me", docs_routing::get_with(auth::me, |op| op.id("getMe").summary("Get the signed-in user")))
+        .route("/api/me", put(auth::update_profile))
         .route("/api/me/password", put(auth::change_password))
-        .route("/api/me/stats", get(auth::stats))
-        .route(
-            "/api/me/avatar",
-            get(auth::avatar).put(auth::set_avatar).delete(auth::remove_avatar).layer(DefaultBodyLimit::max(auth::AVATAR_UPLOAD_LIMIT)),
+        .route("/api/me/keys", get(keys::list).post(keys::create))
+        .route("/api/me/keys/{id}", delete(keys::remove))
+        .api_route(
+            "/api/me/stats",
+            docs_routing::get_with(auth::stats, |op| op.id("getAccountStats").summary("Get account usage counts and storage totals")),
         )
+        .route("/api/me/avatar", get(auth::avatar).put(auth::set_avatar).delete(auth::remove_avatar).layer(DefaultBodyLimit::max(auth::AVATAR_UPLOAD_LIMIT)))
         .route("/api/pin", post(auth::set_pin))
         .route("/api/pin/unlock", post(auth::unlock))
         .route("/api/pin/lock", post(auth::lock))
-        .route("/api/notes", get(notes::list).post(notes::create))
-        .route("/api/notes/{id}", get(notes::get).put(notes::update).delete(notes::remove))
-        .route("/api/notes/{id}/action/{action}", post(notes::action))
-        .route("/api/notes/{id}/export/{format}", get(notes::export))
-        .route("/api/notes/{id}/share", post(notes::share).delete(notes::unshare))
-        .route("/api/public/notes/{token}", get(notes::public_get).put(notes::public_update))
-        .route("/api/files", get(files::list).post(files::upload).layer(DefaultBodyLimit::disable()))
-        .route("/api/files/conflicts", post(files::conflicts))
-        .route("/api/files/{id}", put(files::update).delete(files::remove))
-        .route("/api/files/{id}/action/{action}", post(files::action))
-        .route("/api/files/{id}/raw", get(files::raw))
-        .route("/api/files/{id}/preview", get(files::preview))
-        .route("/api/files/{id}/content", put(files::put_content).layer(DefaultBodyLimit::disable()))
-        .route("/api/files/{id}/convert", get(files::formats).post(files::convert))
-        .route("/api/files/{id}/share", post(files::share).delete(files::unshare))
-        .route("/api/public/files/{token}", get(files::public_raw))
-        .route("/api/folders", get(folders::list).post(folders::create))
-        .route("/api/folders/{id}", put(folders::update).delete(folders::remove))
-        .route("/api/folders/{id}/share", post(folders::share).delete(folders::unshare))
-        .route("/api/public/folders/{token}", get(folders::public_list))
-        .route("/api/public/folders/{token}/files/{id}", get(folders::public_raw))
-        .route("/api/public/folders/{token}/upload", post(folders::public_upload).layer(DefaultBodyLimit::disable()))
-        .route("/api/upload-links", get(requests::list).post(requests::create))
-        .route("/api/upload-links/{id}", put(requests::update).delete(requests::remove))
-        .route("/api/public/uploads/{token}", get(requests::public_get).post(requests::public_upload).layer(DefaultBodyLimit::disable()))
-        .route("/api/public/uploads/{token}/unlock", post(requests::unlock))
-        .route("/api/sites", get(sites::list).post(sites::create))
-        .route("/api/sites/{id}", put(sites::update).delete(sites::remove))
-        .route("/api/sites/{id}/files", get(sites::files).post(sites::upload).layer(DefaultBodyLimit::disable()))
-        .route("/api/sites/{id}/file", get(sites::raw).put(sites::put_file).layer(DefaultBodyLimit::disable()))
-        .route("/api/sites/{id}/move", post(sites::move_files))
-        .route("/api/sites/{id}/delete", post(sites::delete_files))
-        .route("/api/sites/{id}/preview", get(sites::preview))
-        .route("/api/public/sites/{name}", get(sites::public_get))
-        .route("/api/public/sites/{name}/unlock", post(sites::unlock))
-        .route("/site/{name}", get(sites::redirect))
-        .route("/site/{name}/", get(sites::serve))
-        .route("/site/{name}/{*path}", get(sites::serve))
-        .route("/preview/s/{token}", get(sites::redirect))
-        .route("/preview/s/{token}/", get(sites::preview_serve))
-        .route("/preview/s/{token}/{*path}", get(sites::preview_serve))
-        .route("/preview/f/{token}/{*path}", get(files::preview_serve))
-        .route("/api/vault", get(vault::list).post(vault::create))
-        .route("/api/vault/{id}", get(vault::reveal).delete(vault::remove))
-        .route("/api/reminders", get(reminders::list).post(reminders::create))
-        .route("/api/reminders/{id}", put(reminders::update).delete(reminders::remove))
-        .route("/api/reminders/{id}/action/{action}", post(reminders::action))
-        .route("/api/projects", get(projects::list).post(projects::create))
-        .route("/api/projects/{id}", get(projects::get).put(projects::update).delete(projects::remove))
-        .route("/api/projects/{id}/export", get(projects::export))
-        .route("/api/projects/{id}/action/{action}", post(projects::action))
-        .route("/api/projects/{id}/share", post(projects::share).delete(projects::unshare))
-        .route("/api/public/projects/{token}", get(board::public_board))
-        .route("/api/public/projects/{token}/files/{id}/raw", get(board::public_raw))
-        .route("/api/projects/{id}/columns", get(board::columns).post(board::create_column))
-        .route("/api/projects/{id}/tasks", get(board::tasks).post(board::create_task))
-        .route("/api/board/columns", get(board::overview_columns))
-        .route("/api/board/tasks", get(board::overview_tasks))
-        .route("/api/projects/{id}/fields", get(fields::list).post(fields::create))
-        .route("/api/fields/{id}", put(fields::rename).delete(fields::remove))
-        .route("/api/columns/{id}", put(board::rename_column).delete(board::remove_column))
-        .route("/api/columns/{id}/move", post(board::move_column))
-        .route("/api/columns/{id}/done", put(board::set_column_done))
-        .route("/api/tasks/{id}", put(board::update_task).delete(board::remove_task))
-        .route("/api/tasks/{id}/move", post(board::move_task))
-        .route("/api/tasks/{id}/action/{action}", post(board::task_action))
-        .route("/api/tasks/{id}/subtasks", get(board::subtasks).post(board::create_subtask))
-        .route("/api/subtasks/{id}", put(board::update_subtask).delete(board::remove_subtask))
-        .route("/api/dashboard", get(dashboard::get))
-        .route("/api/calendar", get(calendar::get))
-        .route("/api/calendar/sync", post(calendar::sync))
-        .route("/api/events", post(calendar::create))
-        .route("/api/events/{id}", put(calendar::update).delete(calendar::remove))
-        .route("/api/events/{id}/google", post(calendar::push))
-        .route("/api/google", delete(calendar::disconnect))
-        .route("/api/google/connect", get(calendar::connect))
-        .route("/api/google/callback", get(calendar::callback))
+        .merge(notes::routes())
+        .merge(files::routes())
+        .merge(folders::routes())
+        .merge(requests::routes())
+        .merge(sites::routes())
+        .merge(vault::routes())
+        .merge(reminders::routes())
+        .merge(projects::routes())
+        .merge(board::routes())
+        .merge(fields::routes())
+        .merge(dashboard::routes())
+        .merge(calendar::routes())
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -350,7 +297,7 @@ async fn main() {
     let app = Arc::new(App { db, crypto, storage, cfg, login_attempts: Mutex::default(), index, _database: database });
     tokio::spawn(reminders::run(app.clone()));
 
-    let routes = api().route("/", get(page.clone())).fallback_service(spa).with_state(app);
+    let routes = docs::finish(api(), &app.url(""), &base).route("/", get(page.clone())).fallback_service(spa).with_state(app);
     let routes = if base.is_empty() {
         routes
     } else {

@@ -3,18 +3,13 @@ use axum::http::StatusCode;
 use libsql::params;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::St;
 use crate::templates::notice_email;
-use crate::util::{Res, all, bad, err, exec, hash, one, token};
+use crate::util::{Res, all, bad, digest, err, exec, hash, one, token};
 
 const RESET_SECS: i64 = 60 * 60;
 const RESEND_COOLDOWN: i64 = 2 * 60;
-
-fn digest(t: &str) -> String {
-    hex::encode(Sha256::digest(t.as_bytes()))
-}
 
 #[derive(Deserialize)]
 pub struct ForgotReq {
@@ -81,6 +76,7 @@ pub async fn reset(app: St, Json(r): Json<ResetReq>) -> Res<Json<Value>> {
     let user = row.user_id.as_str();
     exec(&app.db, "UPDATE users SET pass = ?1 WHERE id = ?2", params![hash(&r.password), user]).await?;
     app.db.execute("DELETE FROM sessions WHERE user_id = ?1", params![user]).await?;
+    app.db.execute("DELETE FROM api_keys WHERE user_id = ?1", params![user]).await?;
     app.db.execute("DELETE FROM password_resets WHERE user_id = ?1", params![user]).await?;
     app.login_attempts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(user);
     Ok(Json(json!({ "ok": true })))

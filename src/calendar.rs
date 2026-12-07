@@ -1,10 +1,16 @@
+use std::sync::Arc;
+
+use aide::axum::ApiRouter;
+use aide::axum::routing as api;
 use axum::Json;
 use axum::extract::{Path, Query};
 use axum::http::StatusCode;
 use axum::response::Redirect;
+use axum::routing;
 use libsql::params;
 use pulldown_cmark::{Event as Md, LinkType, Options, Parser, Tag, TagEnd, html};
 use reqwest::{Client, RequestBuilder, Url};
+use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,45 +51,70 @@ const ITEM_SELECT: &str = "SELECT 'task' AS kind, t.id, t.title, t.due AS day, N
      FROM reminders r LEFT JOIN notes n ON n.id = r.note_id LEFT JOIN tasks rt ON rt.id = r.task_id \
      WHERE r.user_id = ?1 AND r.archived = 0";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "CalendarEvent")]
 pub struct Event {
     id: String,
     title: String,
+    /// Markdown description.
     description: String,
     location: String,
+    /// Start in Unix seconds; for all-day events 00:00 UTC of the first day.
     start_at: i64,
+    /// End in Unix seconds; for all-day events 00:00 UTC of the last day (inclusive).
     end_at: i64,
+    /// 1 for an all-day event, 0 for a timed one.
     all_day: i64,
+    /// One of `blue`, `green`, `amber`, `red`, `violet`, `slate`.
     color: String,
+    /// Link to the event in Google Calendar, null when it was never synced.
     google_link: Option<String>,
+    /// 1 when the event is linked to the currently connected Google account, 0 otherwise.
     in_google: i64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "CalendarItem")]
 pub struct Item {
+    /// `task`, `subtask` or `reminder`.
     kind: String,
+    /// Id of the task, subtask or reminder.
     id: String,
     title: String,
+    /// Due date as `YYYY-MM-DD` for tasks and subtasks, null for reminders.
     day: Option<String>,
+    /// Reminder time in Unix seconds, null for tasks and subtasks.
     at: Option<i64>,
+    /// Project of the task, null for reminders without a linked task.
     project_id: Option<String>,
+    /// The task itself, the parent task of a subtask, or the task a reminder links to.
     task_id: Option<String>,
+    /// Note a reminder links to, null otherwise.
     note_id: Option<String>,
+    /// Project name for tasks, `project / task` for subtasks, linked note or task title for reminders.
     context: String,
+    /// 1 when the task is in a done column, the subtask is checked or the reminder was sent, 0 otherwise.
     done: i64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "CalendarGoogleStatus")]
 pub struct GoogleStatus {
+    /// Connected Google account.
     email: String,
+    /// Last successful sync in Unix seconds, null when never synced.
     synced: Option<i64>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, JsonSchema)]
 pub struct CalendarData {
+    /// Whether Google Calendar integration is set up on this server.
     configured: bool,
+    /// Connected Google account, null when none is connected.
     google: Option<GoogleStatus>,
+    /// All calendar events, ordered by start.
     events: Vec<Event>,
+    /// Dated tasks and subtasks of active projects plus reminders that are not archived.
     items: Vec<Item>,
 }
 
@@ -98,17 +129,25 @@ pub async fn get(app: St, user: User) -> Res<Json<CalendarData>> {
     }))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
+#[schemars(rename = "CalendarEventInput")]
 pub struct EventReq {
+    /// Required, must not be blank.
     title: String,
+    /// Markdown description, defaults to empty.
     #[serde(default)]
     description: String,
+    /// Defaults to empty.
     #[serde(default)]
     location: String,
+    /// Start in Unix seconds; for all-day events use 00:00 UTC of the first day.
     start_at: i64,
+    /// End in Unix seconds, not before `start_at`; for all-day events use 00:00 UTC of the last day (inclusive).
     end_at: i64,
+    /// Defaults to false.
     #[serde(default)]
     all_day: bool,
+    /// One of `blue`, `green`, `amber`, `red`, `violet`, `slate`; anything else becomes `blue`.
     #[serde(default)]
     color: String,
 }
@@ -328,6 +367,7 @@ async fn refresh(app: &App, http: &Client, link: &Link) -> Res<String> {
 }
 
 pub async fn connect(app: St, user: User) -> Res<Redirect> {
+    user.session()?;
     let cfg = google_app(&app)?;
     let state = app.crypto.seal(&format!("{}:{}", user.id, unix_now()));
     let redirect = app.url("/api/google/callback");
@@ -366,6 +406,7 @@ fn state_valid(app: &App, user: &User, state: &str) -> bool {
 }
 
 async fn link_account(app: &App, user: &User, q: CallbackQ) -> Res<()> {
+    user.session()?;
     let code = q.code.filter(|_| state_valid(app, user, &q.state)).ok_or_else(|| bad("Google sign-in was cancelled"))?;
     let cfg = google_app(app)?;
     let http = Client::new();
@@ -527,6 +568,62 @@ pub async fn sync(app: St, user: User) -> Res<Json<Value>> {
     tx.execute("UPDATE google_links SET synced = unixepoch() WHERE user_id = ?1", params![user.id.as_str()]).await?;
     tx.commit().await?;
     Ok(Json(json!({ "count": events.len() })))
+}
+
+pub fn routes() -> ApiRouter<Arc<App>> {
+    ApiRouter::new()
+        .api_route(
+            "/api/calendar",
+            api::get_with(get, |op| {
+                op.id("getCalendar")
+                    .summary("Get calendar events and dated items")
+                    .description("Returns all events, the Google Calendar connection status, and the dated tasks, subtasks and reminders shown on the calendar.")
+            }),
+        )
+        .api_route(
+            "/api/calendar/sync",
+            api::post_with(sync, |op| {
+                op.id("syncGoogleCalendar").summary("Import events from Google Calendar").description(
+                    "Imports and updates events of the connected primary Google calendar from 365 days ago to 730 days ahead, \
+                     and deletes local copies of Google events that no longer exist in that range. \
+                     Returns `{ \"count\": <number of Google events> }`. Fails with 400 when no Google account is connected.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/events",
+            api::post_with(create, |op| {
+                op.id("createEvent")
+                    .summary("Create an event")
+                    .description("Creates a local event and returns `{ \"id\": \"<uuid>\" }`. It is not sent to Google until `POST /api/events/{id}/google`.")
+            }),
+        )
+        .api_route(
+            "/api/events/{id}",
+            api::put_with(update, |op| {
+                op.id("updateEvent").summary("Update an event").description(
+                    "Replaces every field of the event. When it is linked to the connected Google account, the change is also written to Google. \
+                     Returns `{ \"ok\": true }`.",
+                )
+            })
+            .delete_with(remove, |op| {
+                op.id("deleteEvent").summary("Delete an event").description(
+                    "Deletes the event, and also from Google Calendar when it is linked to the connected account. Returns `{ \"ok\": true }`.",
+                )
+            }),
+        )
+        .api_route(
+            "/api/events/{id}/google",
+            api::post_with(push, |op| {
+                op.id("pushEventToGoogle").summary("Send an event to Google Calendar").description(
+                    "Creates the event in the connected primary Google calendar, or updates it there when already linked. \
+                     Returns `{ \"ok\": true }`. Fails with 400 when no Google account is connected.",
+                )
+            }),
+        )
+        .route("/api/google", routing::delete(disconnect))
+        .route("/api/google/connect", routing::get(connect))
+        .route("/api/google/callback", routing::get(callback))
 }
 
 #[cfg(test)]
