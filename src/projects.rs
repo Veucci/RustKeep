@@ -13,8 +13,8 @@ use crate::files::{ShareReq, clear_share, set_share};
 use crate::util::{Res, all, archive_set, bad, exec, one, uuid};
 
 pub const PROJECT_SELECT: &str = "SELECT p.id, p.name, p.description, p.status, p.created, p.archived, p.share_token, p.share_expires, \
-     (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id) AS tasks, \
-     (SELECT COUNT(*) FROM tasks t JOIN board_columns c ON c.id = t.column_id WHERE t.project_id = p.id AND c.done = 1) AS done \
+     (SELECT COUNT(*) FROM tasks t WHERE t.project_id = p.id AND t.archived = 0) AS tasks, \
+     (SELECT COUNT(*) FROM tasks t JOIN board_columns c ON c.id = t.column_id WHERE t.project_id = p.id AND t.archived = 0 AND c.done = 1) AS done \
      FROM projects p";
 
 const DEFAULT_COLUMNS: [(&str, bool); 3] = [("To do", false), ("In progress", false), ("Done", true)];
