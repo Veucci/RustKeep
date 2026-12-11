@@ -3369,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "rustkeep"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "aide",
  "argon2",
