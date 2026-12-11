@@ -308,7 +308,7 @@ fn read_entry(archive: &mut Archive, index: usize, budget: u64) -> Res<Option<(S
     if entry.is_dir() {
         return Ok(None);
     }
-    let name = entry.name().to_owned();
+    let name = entry.name().map_err(|_| bad("Invalid zip archive"))?.into_owned();
     let mut data = Vec::new();
     entry.take(budget + 1).read_to_end(&mut data).map_err(|_| bad("Invalid zip archive"))?;
     Ok(Some((name, data)))
