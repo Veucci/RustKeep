@@ -495,6 +495,14 @@ pub fn FileManager(#[prop(optional)] project: Option<Id>, #[prop(optional)] arch
         sort_files(&mut list, &order);
         list
     });
+    let (open_file, set_open_file) = query_state("open", "");
+    Effect::new(move |_| {
+        let id = open_file.get();
+        if !id.is_empty() && shown_files.with(|list| list.iter().any(|f| f.id == id)) {
+            d.preview.set(Some(id));
+            set_open_file.run(String::new());
+        }
+    });
     let tab = Signal::derive(move || scope.with(Scope::tab).to_owned());
     let keys = window_event_listener(ev::keydown, move |e| {
         if e.key() != "Escape" || d.preview.get_untracked().is_some() || d.dialog.get_untracked().is_some() {

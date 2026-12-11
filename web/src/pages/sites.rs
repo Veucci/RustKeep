@@ -34,9 +34,9 @@ use crate::widgets::{ListSkeleton, Modal, PageHeader, copy, fmt_size, fmt_time, 
 const NAME_RULE: &str = "1 to 63 lowercase letters, digits and hyphens";
 
 #[derive(Clone, Deserialize, PartialEq)]
-struct Site {
-    id: Id,
-    name: String,
+pub struct Site {
+    pub id: Id,
+    pub name: String,
     enabled: i64,
     locked: i64,
     expires: Option<i64>,

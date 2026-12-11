@@ -29,6 +29,8 @@ pub struct ListQ {
     project: Option<String>,
     /// Substring search in title and body, ignoring ASCII case (title only for secret notes).
     q: Option<String>,
+    /// Maximum number of notes to return, omitted means all.
+    limit: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -58,10 +60,10 @@ pub async fn list(app: St, user: User, Query(q): Query<ListQ>) -> Res<Json<Vec<N
     let sql = format!(
         "SELECT id, title, project_id, archived, updated, share_token, pinned FROM notes WHERE user_id = ?1 AND {filter} \
          AND (?2 IS NULL OR project_id = ?2) AND (?3 IS NULL OR title LIKE ?3 OR body LIKE ?3) \
-         ORDER BY pinned DESC, updated DESC"
+         ORDER BY pinned DESC, updated DESC LIMIT COALESCE(?4, -1)"
     );
     let like = q.q.filter(|s| !s.is_empty()).map(|s| format!("%{s}%"));
-    Ok(Json(all(&app.db, &sql, params![user.id.as_str(), q.project, like]).await?))
+    Ok(Json(all(&app.db, &sql, params![user.id.as_str(), q.project, like, q.limit]).await?))
 }
 
 fn open_title(app: &App, title: String) -> String {

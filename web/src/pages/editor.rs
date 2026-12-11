@@ -153,7 +153,9 @@ fn EditorBody(note: Note) -> impl IntoView {
         save.run(());
     });
     let project_options = Signal::derive(move || {
-        let projects = projects.get().unwrap_or_default().into_iter().map(|p| (p.id.to_string(), p.name));
+        let current = project.get();
+        let projects = projects.get().unwrap_or_default().into_iter();
+        let projects = projects.filter(move |p| p.archived == 0 || current.as_ref() == Some(&p.id)).map(|p| (p.id.to_string(), p.name));
         std::iter::once((String::new(), "No project".to_owned())).chain(projects).collect::<Vec<_>>()
     });
 
