@@ -12,6 +12,7 @@ use time::macros::format_description;
 use time::{Date, Duration, Month, OffsetDateTime, UtcOffset};
 
 use crate::api;
+use crate::components::hooks::use_saved::{use_saved_choice, use_saved_flag};
 use crate::components::ui::badge::{Badge, BadgeVariant};
 use crate::components::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::ui::card::{Card, CardContent, CardDescription, CardHeader, CardTitle};
@@ -253,10 +254,10 @@ impl Filters {
     fn new() -> Self {
         Self {
             q: RwSignal::new(String::new()),
-            events: RwSignal::new(true),
-            tasks: RwSignal::new(true),
-            reminders: RwSignal::new(true),
-            hide_done: RwSignal::new(false),
+            events: use_saved_flag("calendar.events", true),
+            tasks: use_saved_flag("calendar.tasks", true),
+            reminders: use_saved_flag("calendar.reminders", true),
+            hide_done: use_saved_flag("calendar.hide-done", false),
         }
     }
 
@@ -540,7 +541,7 @@ pub fn CalendarPage() -> impl IntoView {
         sending: RwSignal::new(false),
         form: EventForm::new(),
     };
-    let (view, set_view) = query_state("view", "month");
+    let (view, set_view) = use_saved_choice("calendar.view", VIEWS);
     handle_google_return(cal);
 
     view! {

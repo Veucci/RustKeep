@@ -24,6 +24,7 @@ use fields::{CustomFields, FieldFilter, FieldInput};
 
 use crate::api::{self, AutoSave, SaveState};
 use crate::id::Id;
+use crate::components::hooks::use_saved::use_saved_choice;
 use crate::components::ui::badge::{Badge, BadgeVariant};
 use crate::components::ui::button::{Button, ButtonLink, ButtonSize, ButtonVariant};
 use crate::components::ui::checkbox::Checkbox;
@@ -219,7 +220,7 @@ pub fn ProjectList(#[prop(optional)] archive_only: bool) -> impl IntoView {
     let q = RwSignal::new(String::new());
     let (show, set_show) = query_state("show", "all");
     let show = if archive_only { Signal::stored("archived".to_owned()) } else { show };
-    let (sort, set_sort) = query_state("sort", "newest");
+    let (sort, set_sort) = use_saved_choice("projects.sort", SORTS);
     let reload = Callback::new(move |_| list.refetch());
     let rows = move || list.get().flatten().map(|items| arrange(items, &q.get(), &show.get(), &sort.get()));
 
@@ -734,7 +735,7 @@ fn Board(#[prop(optional)] project: Option<Id>, #[prop(optional)] fields: Option
         tasks.set(list);
     });
     let (due, set_due) = query_state("due", "all");
-    let (order, set_order) = query_state("order", "manual");
+    let (order, set_order) = use_saved_choice("tasks.sort", ORDER);
     let (state, set_state) = query_state("tasks", "active");
     let filters = Filters {
         q: RwSignal::new(String::new()),

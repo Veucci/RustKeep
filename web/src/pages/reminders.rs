@@ -11,6 +11,7 @@ use wasm_bindgen::JsValue;
 use crate::api;
 use crate::id::Id;
 use crate::md;
+use crate::components::hooks::use_saved::use_saved_choice;
 use crate::components::ui::badge::{Badge, BadgeVariant};
 use crate::components::ui::button::{Button, ButtonLink, ButtonSize, ButtonVariant};
 use crate::components::ui::card::{Card, CardContent};
@@ -176,7 +177,7 @@ pub fn ReminderList(#[prop(optional)] reload: Option<RwSignal<u32>>, #[prop(opti
     let q = RwSignal::new(String::new());
     let (show, set_show) = query_state("show", "upcoming");
     let show = if archive_only { Signal::stored("archived".to_owned()) } else { show };
-    let (sort, set_sort) = query_state("sort", "soonest");
+    let (sort, set_sort) = use_saved_choice("reminders.sort", SORTS);
     let refresh = Callback::new(move |_| items.refetch());
     let editing = RwSignal::new(None::<Reminder>);
     let edit_open = RwSignal::new(false);

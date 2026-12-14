@@ -7,11 +7,12 @@ use serde_json::{Value, json};
 
 use crate::api;
 use crate::id::Id;
+use crate::components::hooks::use_saved::use_saved_choice;
 use crate::components::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::ui::card::{Card, CardContent, CardHeader, CardTitle};
 use crate::components::ui::input::{Input, InputType};
 use crate::components::ui::label::Label;
-use crate::widgets::{Options, PageHeader, PinGate, SearchBox, SortSelect, Toolbar, Ui, copy, has, query_state, use_ui};
+use crate::widgets::{Options, PageHeader, PinGate, SearchBox, SortSelect, Toolbar, Ui, copy, has, use_ui};
 
 const SORTS: Options = &[("name", "Name A-Z"), ("newest", "Newest"), ("oldest", "Oldest")];
 
@@ -61,7 +62,7 @@ fn VaultInner() -> impl IntoView {
     };
     let reload = Callback::new(move |_| items.refetch());
     let q = RwSignal::new(String::new());
-    let (sort, set_sort) = query_state("sort", "name");
+    let (sort, set_sort) = use_saved_choice("vault.sort", SORTS);
     let rows = move || arrange(items.get().unwrap_or_default(), &q.get(), &sort.get());
 
     view! {

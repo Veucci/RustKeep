@@ -16,6 +16,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{DragEvent, File, HtmlElement, MouseEvent};
 
 use crate::api;
+use crate::components::hooks::use_saved::use_saved_choice;
 use crate::components::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::ui::card::Card;
 use crate::components::ui::checkbox::Checkbox;
@@ -36,6 +37,7 @@ const TABS: Options =
 const PROJECT_TABS: Options = &[("", "Files"), ("archived", "Archived")];
 const SORTS: Options =
     &[("name", "Name A-Z"), ("newest", "Newest"), ("oldest", "Oldest"), ("size", "Largest"), ("small", "Smallest")];
+pub(crate) const LAYOUTS: Options = &[("list", "List view"), ("grid", "Grid view")];
 pub(crate) const DRAG_TYPE: &str = "application/x-rustkeep-items";
 pub(crate) const MENU_BTN: &str = "flex gap-3 items-center px-3 w-full h-9 text-sm text-left rounded-md hover:bg-accent";
 
@@ -429,8 +431,8 @@ pub fn FileManager(#[prop(optional)] project: Option<Id>, #[prop(optional)] arch
     let ui = use_ui();
     let q = RwSignal::new(String::new());
     let (at, set_at) = query_state("in", "");
-    let (sort, set_sort) = query_state("sort", "name");
-    let (layout, set_layout) = query_state("layout", "list");
+    let (sort, set_sort) = use_saved_choice("files.sort", SORTS);
+    let (layout, set_layout) = use_saved_choice("files.layout", LAYOUTS);
     let path = project.map_or("/api/files".to_owned(), |p| format!("/api/files?project={p}"));
     let files = LocalResource::new(move || {
         let path = path.clone();

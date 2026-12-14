@@ -10,6 +10,7 @@ use serde_json::json;
 
 use crate::api;
 use crate::id::Id;
+use crate::components::hooks::use_saved::use_saved_choice;
 use crate::components::ui::badge::{Badge, BadgeVariant};
 use crate::components::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::ui::card::Card;
@@ -130,7 +131,7 @@ fn NotesInner(view: View, embedded: bool) -> impl IntoView {
     let navigate = use_navigate();
     let q = RwSignal::new(String::new());
     let (show, set_show) = query_state("show", "all");
-    let (sort, set_sort) = query_state("sort", "updated");
+    let (sort, set_sort) = use_saved_choice("notes.sort", SORTS);
     let notes = LocalResource::new(move || {
         let path = format!("/api/notes?{}&q={}", view.query(), js_sys::encode_uri_component(&q.get()));
         async move { ui.run(api::get::<Vec<NoteItem>>(&path)).await }

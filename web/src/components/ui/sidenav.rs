@@ -5,6 +5,8 @@ use leptos::web_sys::HtmlElement;
 use leptos_router::hooks::use_location;
 use leptos_ui::{clx, variants, void};
 
+use crate::components::hooks::use_saved::use_saved_flag;
+
 mod components {
     use super::*;
     clx! {SidenavInset, div, "bg-background relative flex w-full flex-1 flex-col data-[variant=Inset]:rounded-lg data-[variant=Inset]:border data-[variant=Inset]:border-sidenav-border data-[variant=Inset]:shadow-sm data-[variant=Inset]:m-2"}
@@ -52,7 +54,7 @@ pub fn SidenavWrapper(
     #[prop(default = true)] default_open: bool,
     children: Children,
 ) -> impl IntoView {
-    let open = RwSignal::new(default_open);
+    let open = use_saved_flag("sidebar.open", default_open);
     let context = SidenavContext { open };
     provide_context(context);
 

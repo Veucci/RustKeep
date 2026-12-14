@@ -13,12 +13,13 @@ use serde_json::{Value, json};
 use web_sys::{DragEvent, MouseEvent};
 
 use crate::api;
+use crate::components::hooks::use_saved::use_saved_choice;
 use crate::components::ui::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::ui::card::Card;
 use crate::components::ui::checkbox::Checkbox;
 use crate::components::ui::empty::{Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle};
 use crate::pages::drive::{FileItem, Kind, KindIcon, Preview, editable};
-use crate::pages::files::{DRAG_TYPE, LayoutButton, MENU_BTN, MenuItem, NameDialog, Row, has_files, menu_position, save_file};
+use crate::pages::files::{DRAG_TYPE, LAYOUTS, LayoutButton, MENU_BTN, MenuItem, NameDialog, Row, has_files, menu_position, save_file};
 use crate::pages::sites::{self, Deploy, Editing, SiteCtx, deploy, drop_entries, dropped, file_url, public_path};
 use crate::widgets::{ListSkeleton, Modal, Options, SearchBox, SortSelect, Ui, copy, fmt_date, fmt_size, fmt_time, has, query_state, use_ui};
 
@@ -331,8 +332,8 @@ pub(crate) fn SiteFiles(site: SiteCtx) -> impl IntoView {
     let ui = use_ui();
     let q = RwSignal::new(String::new());
     let (at, set_at) = query_state("in", "");
-    let (sort, set_sort) = query_state("sort", "name");
-    let (layout, set_layout) = query_state("layout", "list");
+    let (sort, set_sort) = use_saved_choice("site-files.sort", SORTS);
+    let (layout, set_layout) = use_saved_choice("site-files.layout", LAYOUTS);
     let dir = Memo::new(move |_| at.with(|a| folder_key(a)));
     let m = Manager {
         ui,
