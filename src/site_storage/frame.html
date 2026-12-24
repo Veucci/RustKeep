@@ -1,0 +1,72 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>html, body, iframe { margin: 0; width: 100%; height: 100%; border: 0; display: block; overflow: hidden }</style>
+</head>
+<body>
+<script>
+(() => {
+  const LIMIT = 2 * 1024 * 1024;
+  const stores = { local: () => localStorage, session: () => sessionStorage };
+  const keyOf = area => `site:__SITE_ID__:${area}`;
+
+  const load = area => {
+    try {
+      return new Map(JSON.parse(stores[area]().getItem(keyOf(area))) ?? []);
+    } catch {
+      return new Map();
+    }
+  };
+
+  const save = (area, items) => {
+    const text = JSON.stringify([...items]);
+    if (text.length > LIMIT) return;
+    try {
+      stores[area]().setItem(keyOf(area), text);
+    } catch (error) {
+      console.warn("Site storage could not be saved", error);
+    }
+  };
+
+  const edit = (area, change) => {
+    if (!Object.hasOwn(stores, area)) return;
+    const items = load(area);
+    change(items);
+    save(area, items);
+  };
+
+  const showIcon = href => {
+    const icon = document.querySelector("link") ?? document.head.appendChild(document.createElement("link"));
+    icon.rel = "icon";
+    if (icon.href !== href) icon.href = href;
+  };
+
+  const actions = {
+    set: m => edit(m.area, items => items.set(String(m.key), String(m.value))),
+    remove: m => edit(m.area, items => items.delete(String(m.key))),
+    clear: m => edit(m.area, items => items.clear()),
+    title: m => { document.title = String(m.title); },
+    icon: m => showIcon(String(m.href)),
+    hash: m => history.replaceState(null, "", `#${m.hash}`),
+  };
+
+  const frame = document.createElement("iframe");
+  frame.setAttribute("sandbox", "__SANDBOX__");
+  frame.allow = "fullscreen *; autoplay *; clipboard-write *";
+  frame.name = JSON.stringify({ local: [...load("local")], session: [...load("session")] });
+  frame.src = location.href;
+  frame.onload = () => frame.focus();
+
+  addEventListener("message", event => {
+    if (event.source !== frame.contentWindow || event.origin !== "null") return;
+    const action = event.data?.action;
+    if (Object.hasOwn(actions, action)) actions[action](event.data);
+  });
+
+  document.body.append(frame);
+})();
+</script>
+</body>
+</html>

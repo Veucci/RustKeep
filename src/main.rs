@@ -153,7 +153,7 @@ CREATE TABLE IF NOT EXISTS sites (
 CREATE TABLE IF NOT EXISTS site_files (
   id TEXT PRIMARY KEY, site_id TEXT NOT NULL REFERENCES sites(id), path TEXT NOT NULL, key TEXT NOT NULL,
   size INTEGER NOT NULL, mime TEXT NOT NULL, updated INTEGER NOT NULL DEFAULT (unixepoch()),
-  created INTEGER NOT NULL DEFAULT (unixepoch()));
+  uses_storage INTEGER, created INTEGER NOT NULL DEFAULT (unixepoch()));
 CREATE TABLE IF NOT EXISTS api_keys (
   id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), name TEXT NOT NULL, prefix TEXT NOT NULL,
   hash TEXT NOT NULL UNIQUE, scope TEXT NOT NULL DEFAULT 'read', expires INTEGER, last_used INTEGER,

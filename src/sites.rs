@@ -28,6 +28,8 @@ const ZIP_BYTES: u64 = 1 << 30;
 const UNLOCK_SECS: i64 = 7 * 86400;
 const SANDBOX: &str = "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-modals allow-downloads \
      allow-presentation allow-pointer-lock allow-orientation-lock allow-top-navigation-by-user-activation";
+const STORAGE_FRAME: &str = include_str!("site_storage/frame.html");
+const STORAGE_SHIM: &str = include_str!("site_storage/shim.js");
 
 #[derive(Serialize, Deserialize, JsonSchema)]
 pub struct Site {
@@ -348,7 +350,7 @@ async fn save_batch(app: &App, site: &str, staged: &[Staged], replace: bool) -> 
     for s in latest.values() {
         tx.execute(
             "INSERT INTO site_files (id, site_id, path, key, size, mime) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT(site_id, path) DO UPDATE SET key = excluded.key, size = excluded.size, mime = excluded.mime, updated = unixepoch()",
+             ON CONFLICT(site_id, path) DO UPDATE SET key = excluded.key, size = excluded.size, mime = excluded.mime, uses_storage = NULL, updated = unixepoch()",
             params![uuid(), site, s.path.as_str(), s.key.as_str(), s.size, mime_of(&s.path)],
         )
         .await?;
@@ -436,7 +438,7 @@ pub async fn move_files(app: St, user: User, Path(id): Path<String>, Json(r): Js
             return Err(err(StatusCode::CONFLICT, &format!("A file named \"{to}\" already exists")));
         }
         tx.execute(
-            "UPDATE site_files SET path = ?1, mime = ?2 WHERE site_id = ?3 AND path = ?4",
+            "UPDATE site_files SET path = ?1, mime = ?2, uses_storage = NULL WHERE site_id = ?3 AND path = ?4",
             params![to.as_str(), mime_of(&to), id.as_str(), from.as_str()],
         )
         .await?;
@@ -469,6 +471,12 @@ struct Live {
     id: String,
     name: String,
     password: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Script {
+    key: String,
+    uses_storage: Option<i64>,
 }
 
 async fn live(app: &App, name: &str) -> Res<Option<Live>> {
@@ -509,14 +517,76 @@ pub(crate) async fn send(app: &App, f: &Stored, req: Request, status: StatusCode
     if res.status() == StatusCode::OK {
         *res.status_mut() = status;
     }
-    let charset = if f.mime.starts_with("text/") || f.mime.ends_with("json") { "; charset=utf-8" } else { "" };
-    let h = res.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&format!("{}{charset}", f.mime))?);
+    site_headers(res.headers_mut(), &f.mime)?;
+    Ok(res)
+}
+
+fn site_headers(h: &mut HeaderMap, mime: &str) -> Res<()> {
+    let charset = if mime.starts_with("text/") || mime.ends_with("json") { "; charset=utf-8" } else { "" };
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&format!("{mime}{charset}"))?);
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(SANDBOX));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    Ok(())
+}
+
+fn storage_frame(site: &str) -> Response {
+    let sandbox = SANDBOX.trim_start_matches("sandbox ");
+    let page = STORAGE_FRAME.replace("__SITE_ID__", site).replace("__SANDBOX__", sandbox);
+    ([(header::CACHE_CONTROL, "no-store")], Html(page)).into_response()
+}
+
+fn with_shim(page: &[u8]) -> Vec<u8> {
+    let doctype = page.windows(9).position(|w| w.eq_ignore_ascii_case(b"<!doctype"));
+    let start = doctype.and_then(|at| page[at..].iter().position(|b| *b == b'>').map(|end| at + end + 1)).unwrap_or(0);
+    let (head, rest) = page.split_at(start);
+    [head, b"<script>", STORAGE_SHIM.as_bytes(), b"</script>", rest].concat()
+}
+
+fn mentions_storage(content: &[u8]) -> bool {
+    let mentions = |name: &[u8]| content.windows(name.len()).any(|w| w == name);
+    mentions(b"localStorage") || mentions(b"sessionStorage")
+}
+
+async fn scan(app: &App, key: &str) -> Res<bool> {
+    let Ok(content) = app.storage.read(key).await else { return Ok(false) };
+    let found = mentions_storage(&content);
+    app.db.execute("UPDATE site_files SET uses_storage = ?1 WHERE key = ?2", params![i64::from(found), key]).await?;
+    Ok(found)
+}
+
+async fn needs_storage(app: &App, site: &str, f: &Stored) -> Res<bool> {
+    if f.mime != "text/html" {
+        return Ok(false);
+    }
+    let scripts: Vec<Script> = all(
+        &app.db,
+        "SELECT key, uses_storage FROM site_files \
+         WHERE site_id = ?1 AND mime IN ('text/html', 'text/javascript') AND (uses_storage IS NULL OR uses_storage = 1)",
+        params![site],
+    )
+    .await?;
+    let mut needed = scripts.iter().any(|s| s.uses_storage == Some(1));
+    for s in scripts.iter().filter(|s| s.uses_storage.is_none()) {
+        needed |= scan(app, &s.key).await?;
+    }
+    Ok(needed)
+}
+
+fn opens_in_tab(headers: &HeaderMap) -> bool {
+    headers.get("sec-fetch-dest").is_some_and(|v| v == "document")
+}
+
+async fn send_with_shim(app: &App, f: &Stored, status: StatusCode) -> Res<Response> {
+    let mut res = (status, with_shim(&app.storage.read(&f.key).await?)).into_response();
+    site_headers(res.headers_mut(), &f.mime)?;
+    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(res)
+}
+
+async fn send_page(app: &App, site: &str, f: &Stored, req: Request, status: StatusCode) -> Res<Response> {
+    if needs_storage(app, site, f).await? { send_with_shim(app, f, status).await } else { send(app, f, req, status).await }
 }
 
 async fn lookup(app: &App, site: &str, path: &str) -> Res<Option<Stored>> {
@@ -565,7 +635,7 @@ pub async fn preview(app: St, user: User, Path(id): Path<String>, Query(q): Quer
 pub async fn preview_serve(app: St, Path(t): Path<PreviewTarget>, req: Request) -> Res<Response> {
     let site = app.crypto.check_preview("s", &t.token, unix_now()).ok_or_else(not_found)?;
     let Hit::File(f, _) = resolve(&app, &site, &t.path).await? else { return Err(not_found()) };
-    send(&app, &f, req, StatusCode::OK).await
+    send_page(&app, &site, &f, req, StatusCode::OK).await
 }
 
 pub async fn redirect(OriginalUri(uri): OriginalUri) -> Response {
@@ -579,13 +649,17 @@ pub async fn serve(app: St, Path(t): Path<Target>, OriginalUri(uri): OriginalUri
     }
     match resolve(&app, &site.id, &t.path).await? {
         Hit::File(f, root) => {
+            let stored = needs_storage(&app, &site.id, &f).await?;
+            if stored && opens_in_tab(req.headers()) {
+                return Ok(storage_frame(&site.id));
+            }
             if root && req.method() == Method::GET {
                 app.db.execute("UPDATE sites SET views = views + 1 WHERE id = ?1", params![site.id.as_str()]).await?;
             }
-            send(&app, &f, req, StatusCode::OK).await
+            if stored { send_with_shim(&app, &f, StatusCode::OK).await } else { send(&app, &f, req, StatusCode::OK).await }
         }
         Hit::Folder => Ok(add_slash(&uri)),
-        Hit::Missing(Some(f)) => send(&app, &f, req, StatusCode::NOT_FOUND).await,
+        Hit::Missing(Some(f)) => send_page(&app, &site.id, &f, req, StatusCode::NOT_FOUND).await,
         Hit::Missing(None) => Ok(spa(&app, StatusCode::NOT_FOUND)),
     }
 }
@@ -754,6 +828,26 @@ mod tests {
         arrange(&mut s, "docs/v1", true);
         assert_eq!(s[0].path, "docs/v1/index.html");
         assert_eq!(s[1].path, "docs/v1/a.css");
+    }
+
+    #[test]
+    fn puts_shim_after_doctype() {
+        let page = String::from_utf8(with_shim(b"<!-- a -->\n<!DOCTYPE html><html></html>")).expect("utf-8 page");
+        assert!(page.starts_with("<!-- a -->\n<!DOCTYPE html><script>") && page.ends_with("</script><html></html>"));
+        assert!(with_shim(b"<p>x</p>").starts_with(b"<script>"));
+        assert!(!STORAGE_SHIM.contains("</script"));
+    }
+
+    #[test]
+    fn detects_storage_use() {
+        assert!(mentions_storage(b"const a = localStorage.getItem('x')") && mentions_storage(b"window['sessionStorage']"));
+        assert!(!mentions_storage(b"const local = 1; storage()") && !mentions_storage(b""));
+    }
+
+    #[test]
+    fn storage_frame_applies_only_to_pages_opened_in_a_tab() {
+        let dest = |v: &'static str| HeaderMap::from_iter([(header::HeaderName::from_static("sec-fetch-dest"), HeaderValue::from_static(v))]);
+        assert!(opens_in_tab(&dest("document")) && !opens_in_tab(&dest("iframe")) && !opens_in_tab(&HeaderMap::new()));
     }
 
     #[test]
